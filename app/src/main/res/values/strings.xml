@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Zepp Stay Paired</string>
+    <string name="module_description">Stops Zepp from forgetting your watch when Zepp Life (formerly Mi Fit) signs in to the same account.</string>
+    <string-array name="xposed_scope"><item>com.huami.watch.hmwatchmanager</item></string-array>
+</resources>
