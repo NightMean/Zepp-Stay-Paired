@@ -13,6 +13,7 @@ import org.luckypray.dexkit.result.MethodData;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -27,6 +28,10 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
  *
  * <p>This skips only that cleanup, only in the background. The conflict stays recorded, so Zepp
  * still signs in again when it is opened. A normal sign-out is not changed.
+ *
+ * <p>It also repairs a startup race. Zepp reads the account once. If a background thread asks for it
+ * before the startup task opens the user's database, Zepp reads an empty one, takes the owner as
+ * signed out and does not connect the watch until its next start.
  */
 public final class KeepWatchModule implements IXposedHookLoadPackage {
     private static final String TAG = "[ZeppStayPaired " + BuildConfig.VERSION_NAME
@@ -34,8 +39,12 @@ public final class KeepWatchModule implements IXposedHookLoadPackage {
     private static final String ZEPP = "com.huami.watch.hmwatchmanager";
     private static final String ACCOUNT_DELEGATE =
             "com.xiaomi.hm.health.di.koin.imp.AccountDelegateImp";
+    private static final String STARTUP_TASK =
+            "com.xiaomi.hm.health.init.coldlaunch.ExistingUserInitTask";
+    private static final String ACCOUNT = "com.xiaomi.hm.health.model.account.HMPersonInfo";
 
     private final ThreadLocal<Boolean> inConflictHandler = new ThreadLocal<>();
+    private final ThreadLocal<Boolean> inStartupTask = new ThreadLocal<>();
     private volatile int startedActivities;
 
     @Override
@@ -43,42 +52,78 @@ public final class KeepWatchModule implements IXposedHookLoadPackage {
         if (!ZEPP.equals(zepp.packageName) || !ZEPP.equals(zepp.processName)) {
             return;
         }
-        try {
-            long start = System.nanoTime();
-            Targets targets = findTargets(zepp);
-            trackForeground();
-            hook(targets);
-            log("Active. Conflict handler " + targets.conflictHandler + ", cleanup "
-                    + targets.cleanup + ", search " + (System.nanoTime() - start) / 1_000_000 + " ms");
+        try (DexKitBridge dex = openDex(zepp)) {
+            // Separate, so that a Zepp update that breaks one does not stop the other.
+            activate("Conflict protection", () -> protectFromConflict(dex, zepp.classLoader));
+            activate("Startup repair", () -> repairStartup(dex, zepp.classLoader));
         } catch (Throwable e) {
-            log("Not active: this Zepp version does not match. " + e);
+            log("Not active: cannot search Zepp. " + e);
             XposedBridge.log(e);
         }
     }
 
-    private record Targets(Method conflictHandler, Method cleanup) {
+    private static DexKitBridge openDex(LoadPackageParam zepp) {
+        System.loadLibrary("dexkit");
+        return DexKitBridge.create(zepp.appInfo.sourceDir);
+    }
+
+    private interface Feature {
+        String start() throws ReflectiveOperationException;
+    }
+
+    private static void activate(String name, Feature feature) {
+        try {
+            long start = System.nanoTime();
+            String details = feature.start();
+            log(name + ": Active. " + details + ", " + (System.nanoTime() - start) / 1_000_000 + " ms");
+        } catch (Throwable e) {
+            log(name + ": Not active, this Zepp version does not match. " + e);
+            XposedBridge.log(e);
+        }
     }
 
     /** Zepp renames these methods in each release, so they are found by what they use. */
-    private static Targets findTargets(LoadPackageParam zepp) throws NoSuchMethodException {
-        System.loadLibrary("dexkit");
-        try (DexKitBridge dex = DexKitBridge.create(zepp.appInfo.sourceDir)) {
-            MethodData handler = only("conflict handler", dex.findMethod(FindMethod.create()
-                    .matcher(MethodMatcher.create()
-                            .returnType("void")
-                            .paramTypes("long")
-                            .usingStrings("mutexTime", "MUTEX_TIME"))));
-            List<MethodData> cleanups = new ArrayList<>();
-            for (MethodData called : handler.getInvokes()) {
-                if (ACCOUNT_DELEGATE.equals(called.getClassName())
-                        && "void".equals(called.getReturnTypeName())
-                        && called.getParamTypeNames().isEmpty()) {
-                    cleanups.add(called);
-                }
+    private String protectFromConflict(DexKitBridge dex, ClassLoader loader)
+            throws ReflectiveOperationException {
+        MethodData handlerData = only("conflict handler", dex.findMethod(FindMethod.create()
+                .matcher(MethodMatcher.create()
+                        .returnType("void")
+                        .paramTypes("long")
+                        .usingStrings("mutexTime", "MUTEX_TIME"))));
+        List<MethodData> cleanups = new ArrayList<>();
+        for (MethodData called : handlerData.getInvokes()) {
+            if (ACCOUNT_DELEGATE.equals(called.getClassName())
+                    && "void".equals(called.getReturnTypeName())
+                    && called.getParamTypeNames().isEmpty()) {
+                cleanups.add(called);
             }
-            return new Targets(handler.getMethodInstance(zepp.classLoader),
-                    only("cleanup", cleanups).getMethodInstance(zepp.classLoader));
         }
+        Method handler = handlerData.getMethodInstance(loader);
+        Method cleanup = only("cleanup", cleanups).getMethodInstance(loader);
+        trackForeground();
+        hookConflict(handler, cleanup);
+        return "Handler " + handler + ", cleanup " + cleanup;
+    }
+
+    private String repairStartup(DexKitBridge dex, ClassLoader loader)
+            throws ReflectiveOperationException {
+        MethodData taskData = only("startup task", dex.findMethod(FindMethod.create()
+                .matcher(MethodMatcher.create()
+                        .declaredClass(STARTUP_TASK)
+                        .usingStrings("ExistingUserInitTask"))));
+        List<MethodData> openers = new ArrayList<>();
+        for (MethodData called : taskData.getInvokes()) {
+            if ("void".equals(called.getReturnTypeName()) && called.getParamTypeNames().equals(
+                    List.of("android.content.Context", "java.lang.String", "java.lang.String"))) {
+                openers.add(called);
+            }
+        }
+        Method task = taskData.getMethodInstance(loader);
+        Method openDatabase = only("database opener", openers).getMethodInstance(loader);
+        AtomicBoolean accountRead = (AtomicBoolean) XposedHelpers.getStaticObjectField(
+                loader.loadClass(ACCOUNT), "isInitialized");
+        hookStartup(task, openDatabase, accountRead);
+        return "Task " + task + ", database " + openDatabase;
     }
 
     private static MethodData only(String what, List<MethodData> found) {
@@ -88,8 +133,37 @@ public final class KeepWatchModule implements IXposedHookLoadPackage {
         return found.get(0);
     }
 
-    private void hook(Targets targets) {
-        XposedBridge.hookMethod(targets.conflictHandler, new XC_MethodHook() {
+    /** A sign-in opens the database too. It must stay unchanged, so only the startup task counts. */
+    private void hookStartup(Method task, Method openDatabase, AtomicBoolean accountRead) {
+        XposedBridge.hookMethod(task, new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                inStartupTask.set(true);
+            }
+
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                inStartupTask.remove();
+            }
+        });
+        XposedBridge.hookMethod(openDatabase, new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                if (inStartupTask.get() == null || param.hasThrowable()) {
+                    return;
+                }
+                // Zepp holds this lock while it reads, so an unfinished early read is included.
+                synchronized (accountRead) {
+                    if (accountRead.compareAndSet(true, false)) {
+                        log("The account was read too early: Zepp reads it again");
+                    }
+                }
+            }
+        });
+    }
+
+    private void hookConflict(Method handler, Method cleanup) {
+        XposedBridge.hookMethod(handler, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
                 inConflictHandler.set(true);
@@ -100,7 +174,7 @@ public final class KeepWatchModule implements IXposedHookLoadPackage {
                 inConflictHandler.remove();
             }
         });
-        XposedBridge.hookMethod(targets.cleanup, new XC_MethodHook() {
+        XposedBridge.hookMethod(cleanup, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
                 if (inConflictHandler.get() == null) {

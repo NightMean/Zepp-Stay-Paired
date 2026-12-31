@@ -23,6 +23,8 @@ Zepp and Zepp Life (formerly Mi Fit) sign each other out when they use the same 
 
 This module blocks that deletion, so the watch stays connected. It changes nothing when Zepp is on the screen or when you sign out yourself.
 
+It also fixes a rare fault when Zepp starts. Sometimes Zepp reads your account before its data is ready, takes you as signed out, and does not look for the watch until its next start. The module makes Zepp read the account again. This happens only at startup and does not use extra battery.
+
 The two apps still sign each other out. After you use Zepp Life, Zepp may not sync to the cloud until you open it. Zepp then signs in again by itself.
 
 ## Requirements
@@ -44,9 +46,10 @@ The two apps still sign each other out. After you use Zepp Life, Zepp may not sy
 
 Zepp renames its code in each version, so the module searches for the right methods when Zepp starts. Look for `ZeppStayPaired` in the module log of Vector or LSPosed:
 
-- `Active`: the module works.
-- `Not active`: the module does not match this Zepp version and changes nothing.
+- `Active`: this part of the module works. `Conflict protection` and `Startup repair` each have their own line.
+- `Not active`: this part does not match this Zepp version and changes nothing.
 - `kept the paired devices`: the module blocked a deletion.
+- `Zepp reads it again`: the module repaired a start.
 
 ## Build From Source
 
